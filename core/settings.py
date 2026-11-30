@@ -141,6 +141,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
     "DEFAULT_THROTTLE_RATES": {
         "login": "5/minute",  # Matches the 'scope' in LoginThrottle
+        "account_delete": "5/minute",  # Password confirmation attempts
         # 'anon': '100/hour', # Optional: general anonymous API limit
     },
 }

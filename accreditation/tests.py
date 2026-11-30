@@ -1,9 +1,10 @@
 from datetime import date
 
+from django.core.cache import cache
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import CustomUser, Event
+from .models import AuditLog, CustomUser, Event
 
 
 class ConsoleRolePermissionTests(APITestCase):
@@ -121,3 +122,122 @@ class ConsoleRolePermissionTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(response.data['user']['role'], CustomUser.ROLE_SUPERVISOR)
         self.assertEqual(response.data['user']['first_login'], True)
+
+
+class AccountDeletionTests(APITestCase):
+    """Self-service account deletion (``/api/auth/account/``)."""
+
+    def setUp(self):
+        # The deletion endpoint is throttled per user; clear the LocMem cache
+        # so one test's failed attempts cannot bleed into the next.
+        cache.clear()
+        self.ambassador = CustomUser.objects.create_user(
+            email='ambassador@example.com',
+            full_name='Ambassador',
+            password='test-password',
+            role=CustomUser.ROLE_AMBASSADOR,
+        )
+        self.ambassador_id = self.ambassador.pk
+
+    def _delete(self, user, password='test-password'):
+        self.client.force_authenticate(user=user)
+        return self.client.delete(
+            '/api/auth/account/',
+            {'password': password},
+            format='json',
+        )
+
+    def test_user_can_delete_own_account_with_password(self):
+        response = self._delete(self.ambassador)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            CustomUser.objects.filter(pk=self.ambassador_id).exists()
+        )
+        # The audit trail survives, without the account's personal data.
+        audit = AuditLog.objects.get(action='account_self_delete')
+        self.assertIsNone(audit.user)
+        self.assertEqual(audit.resource_id, self.ambassador_id)
+
+    def test_post_alias_also_deletes_the_account(self):
+        self.client.force_authenticate(user=self.ambassador)
+
+        response = self.client.post(
+            '/api/auth/account/',
+            {'password': 'test-password'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            CustomUser.objects.filter(pk=self.ambassador_id).exists()
+        )
+
+    def test_delete_requires_authentication(self):
+        response = self.client.delete(
+            '/api/auth/account/',
+            {'password': 'test-password'},
+            format='json',
+        )
+
+        self.assertIn(
+            response.status_code,
+            (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+        )
+        self.assertTrue(
+            CustomUser.objects.filter(pk=self.ambassador_id).exists()
+        )
+
+    def test_delete_requires_the_correct_password(self):
+        for payload in ({}, {'password': ''}, {'password': 'wrong-password'}):
+            self.client.force_authenticate(user=self.ambassador)
+            response = self.client.delete(
+                '/api/auth/account/', payload, format='json'
+            )
+            self.assertEqual(
+                response.status_code, status.HTTP_400_BAD_REQUEST
+            )
+
+        self.assertTrue(
+            CustomUser.objects.filter(pk=self.ambassador_id).exists()
+        )
+
+    def test_last_admin_cannot_delete_their_account(self):
+        admin = CustomUser.objects.create_user(
+            email='only-admin@example.com',
+            full_name='Only Admin',
+            password='test-password',
+            role=CustomUser.ROLE_ADMIN,
+        )
+
+        response = self._delete(admin)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(CustomUser.objects.filter(pk=admin.pk).exists())
+
+    def test_admin_who_owns_events_must_transfer_them_first(self):
+        admin = CustomUser.objects.create_user(
+            email='event-owner@example.com',
+            full_name='Event Owner',
+            password='test-password',
+            role=CustomUser.ROLE_ADMIN,
+        )
+        # A second admin so the "last admin" guard is not what blocks this.
+        CustomUser.objects.create_user(
+            email='other-admin@example.com',
+            full_name='Other Admin',
+            password='test-password',
+            role=CustomUser.ROLE_ADMIN,
+        )
+        event = Event.objects.create(
+            name='Owned event',
+            start_date=date.today(),
+            end_date=date.today(),
+            created_by=admin,
+        )
+
+        response = self._delete(admin)
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(CustomUser.objects.filter(pk=admin.pk).exists())
+        self.assertTrue(Event.objects.filter(pk=event.pk).exists())

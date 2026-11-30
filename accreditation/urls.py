@@ -7,6 +7,7 @@ urlpatterns = [
     path('auth/login/', views.CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('auth/change-password/', views.ChangePasswordView.as_view(), name='change_password'),
+    path('auth/account/', views.AccountDeleteView.as_view(), name='account_delete'),
     
     # Admin: Ambassador Management
     path('admin/ambassadors/', views.AmbassadorCreateView.as_view(), name='ambassador_create'),

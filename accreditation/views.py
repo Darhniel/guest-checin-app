@@ -19,6 +19,7 @@ from .serializers import (
     OrganizerAPIKeySerializer, AdminGuestCreateSerializer,
 )
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Q, Count
 from django.db.models.functions import TruncHour
 from django.core.cache import cache
@@ -32,7 +33,7 @@ import mimetypes
 from datetime import datetime, time, timedelta
 from rest_framework.views import APIView
 from .validators import validate_custom_data
-from .throttles import LoginThrottle
+from .throttles import AccountDeleteThrottle, LoginThrottle
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,103 @@ class ChangePasswordView(generics.UpdateAPIView):
         user.first_login = False
         user.save()
         return Response({'message': 'Password updated successfully.'}, status=status.HTTP_200_OK)
+
+class AccountDeleteView(APIView):
+    """
+    Delete the authenticated user's own account.
+
+    ``DELETE /api/auth/account/`` with ``{"password": "<current password>"}``.
+    ``POST`` is accepted as an alias for clients or proxies that strip request
+    bodies from DELETE calls.
+
+    Guard rails:
+      - the current password is required, so a stolen token alone cannot
+        destroy the account;
+      - the last active admin/superuser cannot delete themselves;
+      - an account that owns events is refused, because ``Event.created_by``
+        cascades and would erase the event, its guests and its check-in
+        history. Those events must be deleted first.
+    """
+
+    permission_classes = (permissions.IsAuthenticated,)
+    throttle_classes = [AccountDeleteThrottle]
+
+    def delete(self, request):
+        return self._delete(request)
+
+    def post(self, request):
+        # Some mobile clients/proxies drop DELETE bodies; accept the same
+        # confirmation payload over POST.
+        return self._delete(request)
+
+    def _delete(self, request):
+        user = request.user
+        password = request.data.get('password') or ''
+
+        if not password:
+            return Response(
+                {'error': 'Enter your password to delete your account.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not user.check_password(password):
+            return Response(
+                {'error': 'Incorrect password.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Never let the platform lose its last account capable of managing it.
+        is_last_admin = _is_full_admin(user) and not (
+            CustomUser.objects.filter(
+                role=CustomUser.ROLE_ADMIN, is_active=True
+            ).exclude(pk=user.pk).exists()
+        )
+        is_last_superuser = user.is_superuser and not (
+            CustomUser.objects.filter(
+                is_superuser=True, is_active=True
+            ).exclude(pk=user.pk).exists()
+        )
+        if is_last_admin or is_last_superuser:
+            return Response(
+                {
+                    'error': (
+                        'You are the only active admin. Add another admin '
+                        'before deleting your account.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Event.created_by is CASCADE: deleting the owner would silently wipe
+        # the event, its guests, accreditations and API keys.
+        owned_events = user.created_events.count()
+        if owned_events:
+            return Response(
+                {
+                    'error': (
+                        f'This account owns {owned_events} event(s). '
+                        'Deleting it would also delete them, their guests and '
+                        'their check-in history. Delete those events first.'
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        with transaction.atomic():
+            # AuditLog.user is SET_NULL, so the audit trail survives the
+            # deletion while the account's personal data does not.
+            AuditLog.objects.create(
+                user=user,
+                action='account_self_delete',
+                resource_type='CustomUser',
+                resource_id=user.id,
+                details={'role': user.role},
+            )
+            user.delete()
+
+        return Response(
+            {'message': 'Your account has been deleted.'},
+            status=status.HTTP_200_OK,
+        )
 
 class EventGuestsListView(generics.ListAPIView):
     """Returns all guests for an event (used for offline caching)"""
