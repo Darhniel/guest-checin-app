@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import Accreditation, CustomUser, Event, Guest, Location, GuestCategory, OrganizerAPIKey, UserEventAccess
+from .models import Accreditation, CustomUser, Event, Guest, Location, GuestCategory, Organizer, OrganizerAccreditation, OrganizerAPIKey, UserEventAccess
 
 
 
@@ -35,8 +35,20 @@ class CustomUserAdmin(UserAdmin):
 
 @admin.register(Event)
 class EventAdmin(admin.ModelAdmin):
-    list_display = ('name', 'start_date', 'end_date', 'is_active', 'created_by')
-    list_filter = ('is_active', 'start_date')
+    list_display = ('name', 'organizer', 'start_date', 'end_date', 'is_active', 'created_by')
+    list_filter = ('is_active', 'organizer', 'start_date')
+
+@admin.register(Organizer)
+class OrganizerAdmin(admin.ModelAdmin):
+    list_display = ('name', 'slug', 'api_base_url', 'is_active', 'updated_at')
+    list_filter = ('is_active',)
+    search_fields = ('name', 'slug', 'api_base_url')
+
+@admin.register(OrganizerAccreditation)
+class OrganizerAccreditationAdmin(admin.ModelAdmin):
+    list_display = ('guest_name', 'guest_external_id', 'event', 'accredited_at', 'source', 'created_by')
+    list_filter = ('event', 'source', 'accredited_at')
+    search_fields = ('guest_name', 'guest_external_id', 'code')
 
 @admin.register(Location)
 class LocationAdmin(admin.ModelAdmin):

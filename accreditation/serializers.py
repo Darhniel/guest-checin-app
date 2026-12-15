@@ -5,12 +5,15 @@ from django.views import generic
 from django.core.files.base import ContentFile
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
+from .recipe_validation import default_database_for_slug, validate_recipe
 from .models import (
     Accreditation,
     Event,
     Guest,
     Location,
     GuestCategory,
+    Organizer,
+    OrganizerAccreditation,
     OrganizerAPIKey,
     UserEventAccess,
     split_guest_name,
@@ -154,19 +157,160 @@ class GuestCategorySerializer(serializers.ModelSerializer):
         read_only_fields = ('is_active',)
         list_serializer_class = ActiveListSerializer
 
+class OrganizerSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Organizer
+        fields = ('id', 'slug', 'name', 'api_base_url', 'is_active')
+        read_only_fields = fields
+
+class OrganizerDetailSerializer(serializers.ModelSerializer):
+    """Full organizer, including the recipe, for the console editor."""
+
+    event_count = serializers.SerializerMethodField()
+    auth_redacted = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Organizer
+        fields = (
+            'id', 'slug', 'name', 'api_base_url', 'recipe', 'is_active',
+            'event_count', 'auth_redacted', 'created_at', 'updated_at',
+        )
+        read_only_fields = fields
+
+    def get_event_count(self, obj):
+        return obj.events.count()
+
+    def _should_redact_auth(self, instance, request):
+        user = getattr(request, 'user', None)
+        if user is None or getattr(user, 'role', None) == 'admin':
+            return False
+        api = (instance.recipe or {}).get('api')
+        auth = api.get('auth') if isinstance(api, dict) else None
+        return isinstance(auth, dict) and auth.get('type') not in (None, 'none')
+
+    def get_auth_redacted(self, obj):
+        return self._should_redact_auth(obj, self.context.get('request'))
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Recipe auth secrets are for delivery to the app via the per-event
+        # recipe endpoint, not for read-only console roles.
+        if self._should_redact_auth(instance, self.context.get('request')):
+            recipe = dict(data.get('recipe') or {})
+            api = dict(recipe.get('api') or {})
+            api.pop('auth', None)
+            recipe['api'] = api
+            data['recipe'] = recipe
+        return data
+
+
+class OrganizerWriteSerializer(serializers.ModelSerializer):
+    """Create or edit an organizer from the dashboard.
+
+    The recipe's identity fields are filled from the row before validation, so
+    the form only has to describe behaviour. ``_organizer_recipe_payload`` does
+    the same when the app reads the recipe, which keeps the stored JSON and the
+    served recipe in step.
+    """
+
+    api_base_url = serializers.URLField(max_length=500, required=True)
+
+    class Meta:
+        model = Organizer
+        fields = ('id', 'slug', 'name', 'api_base_url', 'recipe', 'is_active')
+
+    def validate_recipe(self, value):
+        if not value:
+            raise serializers.ValidationError(
+                'A recipe is required so the app knows how to talk to this organizer.'
+            )
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('The recipe must be a JSON object.')
+        return value
+
+    def validate(self, attrs):
+        instance = self.instance
+        recipe = dict(
+            attrs.get('recipe')
+            or (instance.recipe if instance is not None else {})
+            or {}
+        )
+        slug = attrs.get('slug', getattr(instance, 'slug', '') or '')
+        name = attrs.get('name', getattr(instance, 'name', '') or '')
+        api_base_url = attrs.get(
+            'api_base_url', getattr(instance, 'api_base_url', '') or ''
+        )
+
+        # The slug is how the app addresses an organizer, and devices keep their
+        # queue under it. Renaming a bound organizer would strand those events,
+        # so refuse until they are moved to another organizer.
+        if instance is not None and slug != (instance.slug or ''):
+            event_count = instance.events.count()
+            if event_count:
+                raise serializers.ValidationError(
+                    {
+                        'slug': (
+                            f'{event_count} '
+                            f'{"event" if event_count == 1 else "events"} '
+                            f'{"is" if event_count == 1 else "are"} bound to '
+                            f'{instance.slug!r}. Move them to another organizer '
+                            'before changing the slug.'
+                        )
+                    }
+                )
+
+        recipe.setdefault('schema_version', 1)
+        recipe['organizer'] = {'slug': slug, 'name': name}
+        recipe['database'] = recipe.get('database') or default_database_for_slug(slug)
+        recipe['api'] = {**(recipe.get('api') or {}), 'base_url': api_base_url}
+
+        errors = validate_recipe(recipe)
+        if errors:
+            raise serializers.ValidationError({'recipe': errors})
+
+        # Two organizers sharing one local database file would mix their rosters
+        # and queues on the device, so refuse the clash here.
+        filename = (recipe.get('database') or {}).get('filename')
+        others = Organizer.objects.exclude(pk=getattr(instance, 'pk', None))
+        for other in others:
+            other_database = (other.recipe or {}).get('database') or {}
+            other_filename = other_database.get('filename') or default_database_for_slug(other.slug)['filename']
+            if filename and other_filename == filename:
+                raise serializers.ValidationError(
+                    {
+                        'recipe': [
+                            'database.filename: '
+                            f'{filename} is already used by {other.name}. '
+                            'Each organizer needs its own local database file.'
+                        ]
+                    }
+                )
+
+        attrs['recipe'] = recipe
+        return attrs
+
+
 class EventSerializer(serializers.ModelSerializer):
     locations = LocationSerializer(many=True, required=False)
     categories = GuestCategorySerializer(many=True, required=False)
     created_by = UserSerializer(read_only=True)
     ambassadors = serializers.SerializerMethodField()
     flyer = Base64ImageField(required=False, allow_null=True)
+    organizer = OrganizerSerializer(read_only=True)
+    organizer_id = serializers.PrimaryKeyRelatedField(
+        queryset=Organizer.objects.all(),
+        source='organizer',
+        write_only=True,
+        required=False,
+        allow_null=True,
+    )
 
     class Meta:
         model = Event
         fields = (
             'id', 'name', 'description', 'logo', 'flyer', 'location_text', 
             'start_date', 'end_date', 'daily_schedule', 'custom_fields_schema',
-            'enforce_hours', 'is_active',
+            'enforce_hours', 'is_active', 'organizer', 'organizer_id',
             'created_by', 'created_at', 'locations', 'categories', 'ambassadors'
         )
 
@@ -178,6 +322,23 @@ class EventSerializer(serializers.ModelSerializer):
         
         # Serialize and return the list of users
         return UserSerializer([access.user for access in accesses], many=True).data
+
+    def validate(self, attrs):
+        """An event must belong to an organizer.
+
+        The model column stays nullable so pre-backfill rows can still be
+        loaded, but no new event and no edit may leave the binding empty.
+        """
+        if 'organizer' in attrs:
+            if attrs['organizer'] is None:
+                raise serializers.ValidationError(
+                    {'organizer_id': 'Choose an organizer for this event.'}
+                )
+        elif self.instance is None or self.instance.organizer_id is None:
+            raise serializers.ValidationError(
+                {'organizer_id': 'Choose an organizer for this event.'}
+            )
+        return attrs
 
     @staticmethod
     def _sync_locations(event, locations_data):
@@ -301,6 +462,17 @@ class AccreditationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Accreditation
         fields = ('id', 'guest_name', 'category_name', 'verified_by_name', 'location_name', 'date', 'time', 'is_accredited')
+
+class OrganizerAccreditationSerializer(serializers.ModelSerializer):
+    """Inbound mirror of an accreditation already written to the organizer API."""
+
+    class Meta:
+        model = OrganizerAccreditation
+        fields = (
+            'id', 'guest_external_id', 'guest_name', 'code', 'accredited_at',
+            'source', 'idempotency_key', 'created_at',
+        )
+        read_only_fields = ('id', 'created_at')
 
 class OrganizerAPIKeySerializer(serializers.ModelSerializer):
     """Masked representation — the raw key is never returned here."""

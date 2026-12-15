@@ -25,6 +25,13 @@ urlpatterns = [
     path('events/<int:event_id>/locations/', views.LocationListView.as_view(), name='location_list'),
     path('events/<int:event_id>/categories/', views.CategoryListView.as_view(), name='category_list'),
     path('events/<int:event_id>/guests/', views.EventGuestsListView.as_view(), name='event_guests'),
+    path('events/<int:event_id>/recipe/', views.EventRecipeView.as_view(), name='event_recipe'),
+
+    # Organizer hub
+    path('organizers/', views.OrganizerListView.as_view(), name='organizer_list'),
+    path('organizers/<int:pk>/', views.OrganizerDetailView.as_view(), name='organizer_detail'),
+    path('organizer-recipes/', views.OrganizerRecipeListView.as_view(), name='organizer_recipe_list'),
+    path('organizers/events/<int:event_id>/accreditations/', views.OrganizerAccreditationView.as_view(), name='organizer_accreditation'),
 
     # Check-in & Activity (Ambassador)
     path('events/<int:event_id>/check-in/', views.CheckInView.as_view(), name='check_in'),

@@ -70,6 +70,27 @@ class CustomUser(AbstractUser):
     def __str__(self):
         return self.full_name or self.email
 
+class Organizer(models.Model):
+    """External organizer whose own API serves an event's guest roster.
+
+    The app reads ``recipe`` to decide how to talk to that API, so adding an
+    organizer is configuration rather than new mobile feature code.
+    """
+
+    slug = models.SlugField(max_length=64, unique=True)
+    name = models.CharField(max_length=255)
+    api_base_url = models.URLField(max_length=500, blank=True)
+    recipe = models.JSONField(default=dict, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return self.name
+
 class Event(models.Model):
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True)
@@ -82,6 +103,14 @@ class Event(models.Model):
     custom_fields_schema = models.JSONField(default=dict, blank=True, help_text='Extra guest fields, e.g. {"fields": [{"key": "company", "label": "Company", "type": "text"}]}')
     enforce_hours = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
+    organizer = models.ForeignKey(
+        Organizer,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='events',
+        help_text='Organizer whose API serves this event. Null only for legacy rows.',
+    )
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='created_events')
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -242,6 +271,47 @@ class Accreditation(models.Model):
 
     def __str__(self):
         return f"{self.guest.names} - {self.date}"
+
+class OrganizerAccreditation(models.Model):
+    """Accreditation performed through an organizer's API, mirrored for reports.
+
+    This is deliberately separate from ``Accreditation``: organizer guests live
+    in the organizer's system and may be accredited once for a lifetime, so
+    they do not fit the backend guest table's daily-unique rule.
+    """
+
+    SOURCE_SCAN = 'scan'
+    SOURCE_MANUAL = 'manual'
+    SOURCE_CHOICES = (
+        (SOURCE_SCAN, 'Scan'),
+        (SOURCE_MANUAL, 'Manual'),
+    )
+
+    event = models.ForeignKey(Event, on_delete=models.CASCADE, related_name='organizer_accreditations')
+    guest_external_id = models.CharField(max_length=64)
+    guest_name = models.CharField(max_length=255, blank=True)
+    code = models.CharField(max_length=255, blank=True)
+    accredited_at = models.DateTimeField()
+    source = models.CharField(max_length=16, choices=SOURCE_CHOICES, default=SOURCE_SCAN)
+    idempotency_key = models.CharField(max_length=255)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='organizer_accreditations',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (('event', 'guest_external_id', 'idempotency_key'),)
+        ordering = ['-accredited_at']
+        indexes = [
+            models.Index(fields=['event', 'accredited_at'], name='org_accred_event_time_idx'),
+        ]
+
+    def __str__(self):
+        return f"{self.guest_name or self.guest_external_id} - {self.event.name}"
 
 def generate_api_key():
     return secrets.token_urlsafe(32)
