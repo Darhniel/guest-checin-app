@@ -10,6 +10,8 @@ from .models import (
     Event,
     Location,
     GuestCategory,
+    Organizer,
+    OrganizerAccreditation,
     UserEventAccess,
     split_guest_name,
 )
@@ -17,13 +19,16 @@ from .serializers import (
     UserSerializer, UserCreateSerializer, AdminCreateSerializer, EventSerializer,
     LocationSerializer, GuestCategorySerializer, OrganizerGuestSerializer,
     OrganizerAPIKeySerializer, AdminGuestCreateSerializer,
+    OrganizerSerializer, OrganizerAccreditationSerializer,
+    OrganizerDetailSerializer, OrganizerWriteSerializer,
 )
 from django.utils import timezone
 from django.db import transaction
-from django.db.models import Q, Count
-from django.db.models.functions import TruncHour
+from django.db.models import Q, Count, Max, Min
+from django.db.models.functions import TruncDate, TruncHour
 from django.core.cache import cache
 import hashlib
+import json
 from rest_framework.permissions import AllowAny
 from .models import Guest, Accreditation, OrganizerAPIKey, AuditLog
 from .serializers import GuestSummarySerializer, GuestDetailSerializer, AccreditationSerializer
@@ -33,6 +38,7 @@ import mimetypes
 from datetime import datetime, time, timedelta
 from rest_framework.views import APIView
 from .validators import validate_custom_data
+from .recipe_validation import default_database_for_slug, flatten_errors
 from .throttles import AccountDeleteThrottle, LoginThrottle
 
 logger = logging.getLogger(__name__)
@@ -47,6 +53,45 @@ def _is_full_admin(user):
 def _can_view_admin_console(user):
     """Admins and view-only supervisors may read dashboard data."""
     return getattr(user, 'role', None) in ('admin', 'supervisor')
+
+
+def _event_for_user(user, event_id):
+    """Return the event if the user may see it, otherwise ``None``."""
+    queryset = Event.objects.select_related('organizer')
+    if getattr(user, 'role', None) in ('admin', 'supervisor'):
+        return queryset.filter(pk=event_id).first()
+    return queryset.filter(pk=event_id, user_access__user=user).first()
+
+
+def _organizer_recipe_payload(organizer, event_id=None, include_auth=True):
+    """Assembles the app-facing recipe for one organizer.
+
+    Identity and base URL come from the organizer row, so the recipe cannot
+    drift from the dashboard's binding. Returns ``None`` when the organizer has
+    no recipe configured yet.
+
+    ``api.auth`` carries credentials, so list responses for non-admin callers
+    omit it. Authenticated per-event recipe delivery (already restricted to
+    ambassadors assigned to that event) includes it.
+    """
+    recipe = dict(organizer.recipe or {})
+    if not recipe:
+        return None
+
+    recipe.setdefault('schema_version', 1)
+    if event_id is not None:
+        recipe['event_id'] = event_id
+    recipe['version'] = organizer.updated_at.isoformat()
+    recipe['organizer'] = {'slug': organizer.slug, 'name': organizer.name}
+    recipe['database'] = recipe.get('database') or default_database_for_slug(organizer.slug)
+    api = dict(recipe.get('api') or {})
+    api['base_url'] = organizer.api_base_url
+    if not include_auth:
+        auth = api.get('auth')
+        if isinstance(auth, dict) and auth.get('type') not in (None, 'none'):
+            api.pop('auth', None)
+    recipe['api'] = api
+    return recipe
 
 class CustomTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [LoginThrottle]
@@ -197,7 +242,7 @@ class EventListView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = Event.objects.select_related('created_by').prefetch_related(
+        queryset = Event.objects.select_related('created_by', 'organizer').prefetch_related(
             'locations', 'categories'
         )
 
@@ -217,7 +262,7 @@ class EventListView(generics.ListCreateAPIView):
         serializer.save(created_by=self.request.user)
 
 class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Event.objects.all()
+    queryset = Event.objects.select_related('organizer').all()
     serializer_class = EventSerializer
     permission_classes = (permissions.IsAuthenticated,)
 
@@ -242,6 +287,217 @@ class EventDetailView(generics.RetrieveUpdateDestroyAPIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
         return super().destroy(request, *args, **kwargs)
+
+class OrganizerListView(generics.ListCreateAPIView):
+    """Organizers available for event binding (dashboard selector).
+
+    The event form reads the active list. Full admins may also pass
+    ``?include_inactive=1`` from the organizers screen, and only they may
+    create a new organizer.
+    """
+
+    def get_serializer_class(self):
+        if self.request.method == 'POST':
+            return OrganizerWriteSerializer
+        return OrganizerSerializer
+
+    def create(self, request, *args, **kwargs):
+        if not _is_full_admin(request.user):
+            return Response(
+                {'error': 'Only full admins can add organizers.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = OrganizerWriteSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'detail': flatten_errors(serializer.errors)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        organizer = serializer.save()
+        return Response(
+            OrganizerDetailSerializer(organizer).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    serializer_class = OrganizerSerializer
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def get_queryset(self):
+        if not _can_view_admin_console(self.request.user):
+            return Organizer.objects.none()
+        if (
+            self.request.query_params.get('include_inactive') == '1'
+            and _is_full_admin(self.request.user)
+        ):
+            return Organizer.objects.all()
+        return Organizer.objects.filter(is_active=True)
+
+class OrganizerDetailView(generics.RetrieveUpdateAPIView):
+    """Read or change one organizer. Editing is full-admin only."""
+
+    queryset = Organizer.objects.all()
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def get_serializer_class(self):
+        if self.request.method in ('PUT', 'PATCH'):
+            return OrganizerWriteSerializer
+        return OrganizerDetailSerializer
+
+    def retrieve(self, request, *args, **kwargs):
+        if not _can_view_admin_console(request.user):
+            return Response(
+                {'error': 'Only the admin console can view organizers.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().retrieve(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        if not _is_full_admin(request.user):
+            return Response(
+                {'error': 'Only full admins can edit organizers.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        instance = self.get_object()
+        serializer = OrganizerWriteSerializer(
+            instance,
+            data=request.data,
+            partial=kwargs.pop('partial', False),
+        )
+        if not serializer.is_valid():
+            return Response(
+                {'detail': flatten_errors(serializer.errors)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        organizer = serializer.save()
+        return Response(OrganizerDetailSerializer(organizer).data)
+
+
+class EventRecipeView(APIView):
+    """Returns the configuration the app needs to serve one event.
+
+    Ambassadors only receive recipes for events assigned to them. The recipe is
+    assembled from the organizer row so identity and base URL cannot drift from
+    the dashboard's binding.
+    """
+
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def get(self, request, event_id):
+        event = _event_for_user(request.user, event_id)
+        if event is None:
+            raise exceptions.NotFound('Event not found.')
+
+        organizer = event.organizer
+        if organizer is None or not organizer.is_active:
+            return Response(
+                {
+                    'error': 'unsupported_organizer',
+                    'message': 'This event has no active organizer configured.',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        recipe = _organizer_recipe_payload(
+            organizer,
+            event_id=event.id,
+            include_auth=True,
+        )
+        if recipe is None:
+            return Response(
+                {
+                    'error': 'unsupported_organizer',
+                    'message': 'This event organizer has no recipe configured yet.',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(recipe)
+
+class OrganizerRecipeListView(APIView):
+    """Every organizer recipe this app user may run.
+
+    The mobile app stores this list, revalidates it with the ETag, and only
+    refetches what changed. Ambassadors receive recipes for the organizers of
+    their assigned events; the admin console receives every active organizer.
+    """
+
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def get(self, request):
+        if _can_view_admin_console(request.user):
+            organizers = Organizer.objects.filter(is_active=True)
+        else:
+            organizers = Organizer.objects.filter(
+                is_active=True, events__user_access__user=request.user
+            ).distinct()
+
+        include_auth = _is_full_admin(request.user)
+        recipes = []
+        for organizer in organizers:
+            payload = _organizer_recipe_payload(
+                organizer,
+                include_auth=include_auth,
+            )
+            if payload is not None:
+                recipes.append(payload)
+
+        body = {
+            'schema_version': 1,
+            'count': len(recipes),
+            'recipes': recipes,
+        }
+        etag = '"{}"'.format(
+            hashlib.md5(
+                json.dumps(body, sort_keys=True, default=str).encode('utf-8')
+            ).hexdigest()
+        )
+
+        if request.headers.get('If-None-Match') == etag:
+            response = Response(status=status.HTTP_304_NOT_MODIFIED)
+            response['ETag'] = etag
+            return response
+
+        response = Response(body)
+        response['ETag'] = etag
+        response['Cache-Control'] = 'private, max-age=0, must-revalidate'
+        return response
+
+class OrganizerAccreditationView(APIView):
+    """Mirrors accreditations already written to the organizer's own API.
+
+    The organizer remains the source of truth for the guest; this table exists
+    so the dashboard's reports can include those accreditations.
+    """
+
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def post(self, request, event_id):
+        event = _event_for_user(request.user, event_id)
+        if event is None:
+            raise exceptions.NotFound('Event not found.')
+
+        serializer = OrganizerAccreditationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        record, created = OrganizerAccreditation.objects.get_or_create(
+            event=event,
+            guest_external_id=data['guest_external_id'],
+            idempotency_key=data['idempotency_key'],
+            defaults={
+                'guest_name': data.get('guest_name', ''),
+                'code': data.get('code', ''),
+                'accredited_at': data['accredited_at'],
+                'source': data.get('source', OrganizerAccreditation.SOURCE_SCAN),
+                'created_by': request.user,
+            },
+        )
+        return Response(
+            OrganizerAccreditationSerializer(record).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
 
 class LocationListView(generics.ListCreateAPIView):
     serializer_class = LocationSerializer
@@ -1289,26 +1545,136 @@ def _daily_series(event, daily_rows):
     return series
 
 
+def _organizer_accreditations(event):
+    return OrganizerAccreditation.objects.filter(event=event)
+
+
+def _combine_daily_rows(native_rows, organizer_rows):
+    """Merge native and organizer daily aggregates by calendar date."""
+    totals = {}
+    for row in native_rows:
+        totals[row['date']] = {
+            'date': row['date'],
+            'checkins': row['checkins'],
+            'guests': row['guests'],
+        }
+    for row in organizer_rows:
+        day = row['day']
+        if day is None:
+            continue
+        entry = totals.setdefault(
+            day, {'date': day, 'checkins': 0, 'guests': 0}
+        )
+        entry['checkins'] += row['checkins']
+        entry['guests'] += row['guests']
+    return sorted(totals.values(), key=lambda item: item['date'])
+
+
+def _combine_checkin_bounds(
+    native_first, native_last, organizer_first, organizer_last
+):
+    """Earliest date and latest timestamp across both accreditation sources."""
+    tz = timezone.get_current_timezone()
+
+    def aware(value):
+        return timezone.make_aware(value, tz) if timezone.is_naive(value) else value
+
+    first_dates = []
+    if native_first and native_first.get('date'):
+        first_dates.append(native_first['date'])
+    if organizer_first:
+        first_dates.append(timezone.localtime(organizer_first).date())
+
+    last_values = []
+    if native_last and native_last.get('date'):
+        last_values.append(
+            aware(
+                datetime.combine(
+                    native_last['date'], native_last['time'] or time.min
+                )
+            )
+        )
+    if organizer_last:
+        last_values.append(aware(organizer_last))
+
+    return (
+        min(first_dates) if first_dates else None,
+        max(last_values) if last_values else None,
+    )
+
+
 def _event_summary(event):
-    """Cheap report aggregates (no guest list) for an event."""
+    """Cheap report aggregates (no guest list) for an event.
+
+    Native accreditations and organizer API accreditations are unioned so a
+    report reflects both sources. "Total guests" counts native guests plus the
+    distinct organizer guests mirrored back to us; the full organizer roster
+    lives in the organizer's own system.
+    """
     today = timezone.localdate()
     accreditations = Accreditation.objects.filter(event=event, is_accredited=True)
+    organizer_accreditations = _organizer_accreditations(event)
 
-    total_guests = Guest.objects.filter(event=event).count()
-    accredited_guests = accreditations.values('guest_id').distinct().count()
-    total_checkins = accreditations.count()
-    checked_in_today = accreditations.filter(date=today).count()
+    native_guests = Guest.objects.filter(event=event).count()
+    native_accredited_guests = (
+        accreditations.values('guest_id').distinct().count()
+    )
+    native_checkins = accreditations.count()
+    native_today = accreditations.filter(date=today).count()
 
-    daily_rows = list(
+    organizer_guests = (
+        organizer_accreditations.values('guest_external_id').distinct().count()
+    )
+    organizer_checkins = organizer_accreditations.count()
+    organizer_today = organizer_accreditations.filter(
+        accredited_at__date=today
+    ).count()
+
+    total_guests = native_guests + organizer_guests
+    accredited_guests = native_accredited_guests + organizer_guests
+    total_checkins = native_checkins + organizer_checkins
+    checked_in_today = native_today + organizer_today
+
+    native_daily_rows = list(
         accreditations.values('date')
         .annotate(checkins=Count('id'), guests=Count('guest', distinct=True))
         .order_by('date')
     )
-    first = accreditations.order_by('date', 'time').values('date', 'time').first()
-    last = accreditations.order_by('-date', '-time').values('date', 'time').first()
+    organizer_daily_rows = list(
+        organizer_accreditations.annotate(day=TruncDate('accredited_at'))
+        .values('day')
+        .annotate(
+            checkins=Count('id'),
+            guests=Count('guest_external_id', distinct=True),
+        )
+        .order_by('day')
+    )
+    daily_rows = _combine_daily_rows(native_daily_rows, organizer_daily_rows)
+
+    native_first = accreditations.order_by('date', 'time').values(
+        'date', 'time'
+    ).first()
+    native_last = accreditations.order_by('-date', '-time').values(
+        'date', 'time'
+    ).first()
+    organizer_first = (
+        organizer_accreditations.order_by('accredited_at')
+        .values_list('accredited_at', flat=True)
+        .first()
+    )
+    organizer_last = (
+        organizer_accreditations.order_by('-accredited_at')
+        .values_list('accredited_at', flat=True)
+        .first()
+    )
+    first_checkin_date, last_checkin_at = _combine_checkin_bounds(
+        native_first, native_last, organizer_first, organizer_last
+    )
 
     attendance_rate = (
-        round((accredited_guests / total_guests) * 100, 1) if total_guests else 0.0
+        round((accredited_guests / total_guests) * 100, 1)
+        if total_guests
+        else 0.0
     )
 
     return {
@@ -1324,16 +1690,30 @@ def _event_summary(event):
             event=event, user__is_active=True
         ).count(),
         'first_checkin_date': (
-            first['date'].isoformat() if first and first.get('date') else None
+            first_checkin_date.isoformat() if first_checkin_date else None
         ),
         'last_checkin_at': (
-            datetime.combine(last['date'], last['time'] or time.min).isoformat()
-            if last and last.get('date')
-            else None
+            last_checkin_at.isoformat() if last_checkin_at else None
         ),
         'avg_checkins_per_day': (
             round(total_checkins / len(daily_rows), 1) if daily_rows else 0.0
         ),
+        'native_guests': native_guests,
+        'native_checkins': native_checkins,
+        'organizer_guests': organizer_guests,
+        'organizer_checkins': organizer_checkins,
+        'sources': [
+            {
+                'source': 'native',
+                'checkins': native_checkins,
+                'guests': native_accredited_guests,
+            },
+            {
+                'source': 'organizer',
+                'checkins': organizer_checkins,
+                'guests': organizer_guests,
+            },
+        ],
         'daily': _daily_series(event, daily_rows),
     }
 
@@ -1392,12 +1772,20 @@ def _image_file_data_url(image_field):
 def _event_report(event):
     """Full report payload for a single event, including the guest list."""
     accreditations = Accreditation.objects.filter(event=event, is_accredited=True)
+    organizer_accreditations = _organizer_accreditations(event)
     summary = _event_summary(event)
     total_checkins = summary['total_checkins']
 
     hourly_counts = {}
     for checked_at in accreditations.values_list('time', flat=True):
         hour = checked_at.hour if checked_at else 0
+        hourly_counts[hour] = hourly_counts.get(hour, 0) + 1
+    for accredited_at in organizer_accreditations.values_list(
+        'accredited_at', flat=True
+    ):
+        if accredited_at is None:
+            continue
+        hour = timezone.localtime(accredited_at).hour
         hourly_counts[hour] = hourly_counts.get(hour, 0) + 1
 
     start_hour, end_hour = _hour_range(event, hourly_counts.keys())
@@ -1452,6 +1840,20 @@ def _event_report(event):
             ),
         })
 
+    if summary['organizer_guests']:
+        organizer_name = (
+            event.organizer.name if event.organizer else 'Organizer guests'
+        )
+        by_category.append({
+            'id': -1,
+            'name': organizer_name,
+            'color': '#7C3AED',
+            'guests': summary['organizer_guests'],
+            'checked_in': summary['organizer_guests'],
+            'checkins': summary['organizer_checkins'],
+            'rate': 100.0,
+        })
+
     by_location = [
         {
             'name': row['location__name'] or 'No location',
@@ -1466,19 +1868,52 @@ def _event_report(event):
         .annotate(count=Count('id'))
         .order_by('-count')
     ]
+    if summary['organizer_checkins']:
+        by_location.append({
+            'name': 'Organizer API',
+            'count': summary['organizer_checkins'],
+            'share': round(
+                (summary['organizer_checkins'] / total_checkins) * 100, 1
+            ) if total_checkins else 0.0,
+        })
+        by_location.sort(key=lambda row: row['count'], reverse=True)
 
-    by_ambassador = [
-        {
-            'name': row['verified_by__full_name'] or 'Unassigned',
-            'email': row['verified_by__email'] or '',
-            'count': row['count'],
-        }
-        for row in accreditations.values(
-            'verified_by__full_name', 'verified_by__email'
+    ambassador_totals = {}
+
+    def add_ambassador(name, email, count):
+        key = (email or '').strip().lower() or (name or '').strip().lower()
+        entry = ambassador_totals.setdefault(
+            key,
+            {
+                'name': name or 'Unassigned',
+                'email': email or '',
+                'count': 0,
+            },
         )
-        .annotate(count=Count('id'))
-        .order_by('-count')
-    ]
+        entry['count'] += count
+
+    for row in accreditations.values(
+        'verified_by__full_name', 'verified_by__email'
+    ).annotate(count=Count('id')):
+        add_ambassador(
+            row['verified_by__full_name'],
+            row['verified_by__email'],
+            row['count'],
+        )
+    for row in organizer_accreditations.values(
+        'created_by__full_name', 'created_by__email'
+    ).annotate(count=Count('id')):
+        add_ambassador(
+            row['created_by__full_name'],
+            row['created_by__email'],
+            row['count'],
+        )
+
+    by_ambassador = sorted(
+        ambassador_totals.values(),
+        key=lambda row: row['count'],
+        reverse=True,
+    )
 
     first_checkin = {}
     last_checkin = {}
@@ -1532,9 +1967,57 @@ def _event_report(event):
                 else None
             ),
             'location': last['location__name'] if last else None,
+            'source': 'native',
         })
 
-    recent_checkins = [
+    organizer_name = (
+        event.organizer.name if event.organizer else 'Organizer guests'
+    )
+
+    organizer_guest_rows = (
+        organizer_accreditations.values('guest_external_id')
+        .annotate(
+            checkins=Count('id'),
+            guest_name=Max('guest_name'),
+            code=Max('code'),
+            first=Min('accredited_at'),
+            last=Max('accredited_at'),
+        )
+        .order_by('guest_name', 'guest_external_id')
+    )
+    for index, row in enumerate(organizer_guest_rows, start=1):
+        first_at = timezone.localtime(row['first']) if row['first'] else None
+        last_at = timezone.localtime(row['last']) if row['last'] else None
+        name = row['guest_name'] or row['guest_external_id']
+        guests.append({
+            'id': -index,
+            'ticket_number': row['code'] or row['guest_external_id'],
+            'first_name': '',
+            'last_name': '',
+            'names': name,
+            'adult_names': name,
+            'email': '',
+            'phone': '',
+            'phone_number': '',
+            'category': organizer_name,
+            'category_color': '#7C3AED',
+            'custom_data': {},
+            'checked_in': True,
+            'checkins': row['checkins'],
+            'first_checkin_date': (
+                first_at.date().isoformat() if first_at else None
+            ),
+            'last_checkin_date': (
+                last_at.date().isoformat() if last_at else None
+            ),
+            'last_checkin_time': (
+                last_at.time().isoformat() if last_at else None
+            ),
+            'location': 'Organizer API',
+            'source': 'organizer',
+        })
+
+    native_recent = [
         {
             'guest_name': row.guest.names,
             'category': row.guest.category.name if row.guest.category else None,
@@ -1542,11 +2025,31 @@ def _event_report(event):
             'ambassador': row.verified_by.full_name if row.verified_by else None,
             'date': row.date.isoformat(),
             'time': row.time.isoformat() if row.time else None,
+            'source': 'native',
         }
         for row in accreditations.select_related(
             'guest__category', 'location', 'verified_by'
         ).order_by('-date', '-time')[:12]
     ]
+    organizer_recent = []
+    for row in organizer_accreditations.select_related('created_by').order_by(
+        '-accredited_at'
+    )[:12]:
+        checked_at = timezone.localtime(row.accredited_at)
+        organizer_recent.append({
+            'guest_name': row.guest_name or row.guest_external_id,
+            'category': organizer_name,
+            'location': 'Organizer API',
+            'ambassador': row.created_by.full_name if row.created_by else None,
+            'date': checked_at.date().isoformat(),
+            'time': checked_at.time().isoformat(),
+            'source': 'organizer',
+        })
+    recent_checkins = sorted(
+        native_recent + organizer_recent,
+        key=lambda row: (row['date'], row['time'] or ''),
+        reverse=True,
+    )[:12]
 
     summary_payload = {key: value for key, value in summary.items() if key != 'daily'}
 
@@ -1575,7 +2078,9 @@ class AdminReportsListView(APIView):
         if not _can_view_admin_console(request.user):
             return Response({'error': 'Admin only'}, status=403)
 
-        events = Event.objects.select_related('created_by').prefetch_related(
+        events = Event.objects.select_related(
+            'created_by', 'organizer'
+        ).prefetch_related(
             'locations', 'categories'
         ).order_by('-start_date')
 
@@ -1623,7 +2128,9 @@ class AdminEventReportView(APIView):
             return Response({'error': 'Admin only'}, status=403)
 
         try:
-            event = Event.objects.select_related('created_by').prefetch_related(
+            event = Event.objects.select_related(
+                'created_by', 'organizer'
+            ).prefetch_related(
                 'locations', 'categories'
             ).get(pk=event_id)
         except Event.DoesNotExist:

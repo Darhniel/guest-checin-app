@@ -1,0 +1,156 @@
+name: Deploy backend
+
+# Tests on every pull request, deploys to the VPS only from main.
+# One-time setup and the required variables are documented in DEPLOYMENT.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-deploy
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    name: Test and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      # Test-only values. The real .env stays on the VPS and is never uploaded.
+      DJANGO_SECRET_KEY: ci-only-not-a-real-secret
+      DEBUG: "False"
+      ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+      SECURE_SSL_REDIRECT: "False"
+      DATABASE_URL: sqlite:///./ci.sqlite3
+
+      VPS_HOST: ${{ vars.VPS_HOST }}
+      VPS_USER: ${{ vars.VPS_USER || 'deploy_gc' }}
+      VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.BACKEND_DEPLOY_PATH || '/home/deploy_gc/guest-checin-app' }}
+      SYSTEMD_SERVICE: ${{ vars.BACKEND_SYSTEMD_SERVICE || 'gunicorn-gc' }}
+      HEALTHCHECK_URL: ${{ vars.BACKEND_HEALTHCHECK_URL }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          # Match this to `venv/bin/python --version` on the VPS.
+          python-version: ${{ vars.PYTHON_VERSION || '3.13' }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Django checks
+        run: python manage.py check
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Tests
+        run: python manage.py test
+
+      - name: Configure SSH
+        if: github.event_name != 'pull_request'
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VPS_HOST:-}" ]; then
+            echo "::error::Set vars.VPS_HOST."
+            exit 1
+          fi
+          if [ -z "${VPS_SSH_KEY:-}" ]; then
+            echo "::error::Set secrets.VPS_SSH_KEY."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          if [ -n "${VPS_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+          fi
+
+      - name: Check deploy path
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          ssh -p "$VPS_PORT" -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes \
+            "$VPS_USER@$VPS_HOST" \
+            "test -d '$DEPLOY_PATH' || { echo 'Missing deploy path: $DEPLOY_PATH'; exit 1; }"
+
+      - name: Upload source
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          SSH="ssh -p $VPS_PORT -i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes"
+
+          # Runtime state stays on the server: .env, venv, media, staticfiles,
+          # logs and the local database are excluded from both upload and delete.
+          rsync -az --delete \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude '.env' \
+            --exclude '.env.*' \
+            --exclude 'venv/' \
+            --exclude 'media/' \
+            --exclude 'staticfiles/' \
+            --exclude 'logs/' \
+            --exclude 'backups/' \
+            --exclude 'db.sqlite3' \
+            --exclude '*.sqlite3' \
+            --exclude '__pycache__/' \
+            --exclude '*.pyc' \
+            --exclude '.pytest_cache/' \
+            --exclude '*.log' \
+            -e "$SSH" \
+            ./ "$VPS_USER@$VPS_HOST:$DEPLOY_PATH/"
+
+      - name: Migrate and restart
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          ssh -p "$VPS_PORT" -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes \
+            "$VPS_USER@$VPS_HOST" \
+            "DEPLOY_PATH='$DEPLOY_PATH' SYSTEMD_SERVICE='$SYSTEMD_SERVICE' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+
+          if [ ! -x venv/bin/python ]; then
+            echo "Missing virtualenv at $DEPLOY_PATH/venv"
+            exit 1
+          fi
+
+          venv/bin/python -m pip install --upgrade pip
+          venv/bin/python -m pip install -r requirements.txt
+          venv/bin/python manage.py migrate --noinput
+          venv/bin/python manage.py collectstatic --noinput
+
+          # Passwordless sudo is required for this exact service; see DEPLOYMENT.md.
+          sudo -n systemctl restart "$SYSTEMD_SERVICE"
+          sudo -n systemctl is-active --quiet "$SYSTEMD_SERVICE"
+          REMOTE
+
+      - name: Health check
+        if: github.event_name != 'pull_request' && vars.BACKEND_HEALTHCHECK_URL != ''
+        run: |
+          curl --fail --silent --show-error --retry 10 --retry-delay 3 "$HEALTHCHECK_URL"
